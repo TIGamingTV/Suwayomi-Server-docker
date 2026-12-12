@@ -101,6 +101,56 @@ There are a number of environment variables available to configure Suwayomi:
 ### Memory
 To keep the server's memory from growing over time, the image sets `MALLOC_ARENA_MAX=2` and `JDK_JAVA_OPTIONS=-XX:TrimNativeHeapInterval=60000 -XX:G1PeriodicGCInterval=300000 -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10`: the JVM gives freed native memory back to the system every minute, keeps at most 30% of its heap empty, and runs a garbage collection after 5 minutes without any so the heap shrinks back once the server is idle. Redefine either variable to change it. Other Java options, like a maximum heap size, can be passed with `JAVA_TOOL_OPTIONS`, for example `JAVA_TOOL_OPTIONS=-Xmx1g`.
 
+### Supervisor: WebView on demand, sleep when idle
+The container runs a small supervisor (`supervisor/`, about 10 MB) in front of the server. It listens on Suwayomi's port, proxies to the server on a loopback port, and saves memory in two ways:
+
+- **WebView on demand.** The upstream image always starts Chromium (KCEF) and the Xvfb display it renders on, and preloads `libcef.so` into Java, whether or not anything uses a WebView. Here the server starts *slim*, without them. When a WebView is asked for (`/api/v1/webview`, or `POST /__supervisor/webview`), it is restarted with them, once the requests in flight are done. After `ENGINE_WEBVIEW_IDLE_MINUTES` with the WebView unused, it goes back to slim.
+- **Sleep.** With `ENGINE_SLEEP=true`, the server is stopped after `ENGINE_IDLE_MINUTES` without a request, which leaves only the supervisor. The next request starts it again and waits for it. Stopping is a clean shutdown (SIGTERM), and Suwayomi's page cache (`/tmp/Tachidesk/manga-cache`) is emptied each time.
+
+Measured with 9 extensions installed, after browsing, searching and reading through each:
+
+| Setup | Resident memory |
+|---|---|
+| Slim, `-Xmx768m -XX:+UseSerialGC`, no other options | 516 MB |
+| Slim, with the `ENGINE_JAVA_OPTS` defaults below | 447 MB |
+| Slim, defaults plus `-XX:+UseG1GC -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1` | 325 MB |
+| Asleep | about 10 MB (the supervisor) |
+
+Waking took 2.7 s on the test machine (9 extensions); a slower CPU takes longer. Every request waits for it.
+
+|           Variable                |   Default   | Description |
+|:---------------------------------:|:-----------:|:------------|
+|      **ENGINE_SUPERVISOR**        |   `true`    | `false` starts the server directly, as upstream: with Chromium, unless `ENGINE_WEBVIEW=off` or `KCEF_ENABLED=false`. |
+|        **ENGINE_WEBVIEW**         | `on-demand` | `off`: never start Chromium; extensions that need a WebView fail. `on-demand`: slim until a WebView is asked for. `always`: always with Chromium. |
+|  **ENGINE_WEBVIEW_IDLE_MINUTES**  |    `10`     | In `on-demand` mode, how long the WebView may go unused before the server goes back to slim. |
+|         **ENGINE_SLEEP**          |   `false`   | Stop the server when idle and start it on the next request. |
+|      **ENGINE_IDLE_MINUTES**      |    `15`     | How long the server must go without a request before it sleeps. |
+|       **ENGINE_JAVA_OPTS**        | `-XX:+UseCompactObjectHeaders -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m` | Java options added to the command line. Set to empty to remove them. Choose the collector and heap with `JAVA_TOOL_OPTIONS`; a collector here would conflict with one there. |
+|     **ENGINE_START_TIMEOUT**      |    `300`    | Seconds the server has to start answering before the start counts as failed. |
+|      **ENGINE_STOP_TIMEOUT**      |    `30`     | Seconds the server has to exit before it is killed. |
+|     **ENGINE_INTERNAL_PORT**      |   `4568`    | The loopback port the server listens on behind the supervisor. |
+
+The image also sets `WEB_UI_ENABLED=false`, so Suwayomi's own web UI is off. Set `WEB_UI_ENABLED=true` to turn it back on.
+
+**Request headers.** Clients can say how a request treats a sleeping server. The supervisor removes these headers before the request reaches Suwayomi:
+- `X-Engine-Wake: 0`: do not start the server for this request. While it is not running, the request gets `503` with `X-Engine-State: asleep` (or `starting`, `stopping`, ...). Use this for background housekeeping.
+- `X-Engine-Touch: 0`: this request does not postpone the next sleep. Use this for polling.
+- `X-Engine-Reason: <text>`: why the server is woken, for the log.
+
+Every answer carries `X-Engine-Supervisor: <version>`, and proxied answers carry `X-Engine-State: running`.
+
+**Control API** (under `/__supervisor/`):
+
+| Request | What it does |
+|---|---|
+| `GET health` | `200` unless the server keeps failing to start. Never wakes it. This is the container's `HEALTHCHECK`. |
+| `GET state` | State, mode, memory (`serverBytes` for the JVM's process group, `containerBytes` for the cgroup), settings, last activity, when it will sleep. |
+| `POST wake` | Starts the server and answers once it is up. A client calls this first, so its own request timeout does not have to cover a cold start. |
+| `POST webview` | Same as `wake`, but with Chromium. |
+| `GET` / `POST config` | Reads or changes `{"sleep": bool, "idleMinutes": n, "webview": "off\|on-demand\|always"}`, or `{"reset": true}`. Changes are saved in `supervisor.json` in the data volume and win over the environment until reset. |
+
+`webview` and a `POST` to `config` need Suwayomi's own login, as Basic auth, whenever Suwayomi has authentication on.
+
 > [!CAUTION]
 > This docker image is known to occasionally fail to work. This seems to be caused by problems in the download. If the logs simply end with `LD_PRELOAD=/opt/catch_abort.so /home/suwayomi/.local/share/Tachidesk/bin/kcef/libcef.so`, please remove the downloaded image and pull again. If this does not help, open a [new issue](https://github.com/Suwayomi/Suwayomi-Server-docker/issues/new).
 

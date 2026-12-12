@@ -12,6 +12,6 @@ jobs:
     uses: ./.github/workflows/container.yml
     with:
       tachidesk_release_type: 'preview'
-      # i.e. only upload the container on push-to-main
-      do_upload: ${{ github.event_name == 'push' }}
+      # i.e. only upload the container on push-to-main, and only upstream: a fork cannot push to ghcr.io/suwayomi
+      do_upload: ${{ github.event_name == 'push' && github.repository_owner == 'Suwayomi' }}
     secrets: inherit

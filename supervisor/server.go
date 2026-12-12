@@ -106,6 +106,9 @@ func (s *Server) notAvailable(w http.ResponseWriter, err error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	if b, ok := v.(statusBody); ok && w.Header().Get(HeaderState) == "" {
+		w.Header().Set(HeaderState, string(b.State))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -142,6 +145,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		if st == Failed && !s.Store.Effective().Sleep {
 			code = http.StatusServiceUnavailable
 		}
+		w.Header().Set(HeaderState, string(st))
 		writeJSON(w, code, map[string]any{"ok": code == http.StatusOK, "state": st})
 	case "state":
 		if r.Method != http.MethodGet {

@@ -57,7 +57,7 @@ func main() {
 	m := &Manager{
 		Settings:     store.Effective,
 		Launcher:     &execLauncher{command: envStr("ENGINE_COMMAND", "/home/suwayomi/start_engine.sh"), internalPort: internalPort},
-		Ready:        readyProbe(internalPort),
+		Ready:        readyProbe(internalPort, logger.Printf),
 		Now:          time.Now,
 		Log:          logger,
 		StartTimeout: time.Duration(envInt("ENGINE_START_TIMEOUT", 300, 30, 3600)) * time.Second,

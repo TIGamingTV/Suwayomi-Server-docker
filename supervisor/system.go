@@ -46,10 +46,19 @@ func (l *execLauncher) Start(mode Mode) (Proc, error) {
 	return &execProc{cmd: cmd}, nil
 }
 
-// readyProbe: Suwayomi answers its about endpoint (401 with authentication on) once Javalin is up.
-func readyProbe(port int) func(ctx context.Context) bool {
+// readyProbe: Suwayomi is up once Javalin answers at all. Its about endpoint says 200, or 401 with basic auth on, and a
+// login mode or a newer server can answer it with a redirect instead: any answer under 500 is a server that is up.
+func readyProbe(port int, logf func(string, ...any)) func(ctx context.Context) bool {
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	u := fmt.Sprintf("http://127.0.0.1:%d/api/v1/settings/about", port)
+	last := ""
+	note := func(s string) {
+		// Each new kind of answer once, so a start that never becomes ready says why in the log.
+		if s != last {
+			last = s
+			logf("readiness probe: %s", s)
+		}
+	}
 	return func(ctx context.Context) bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -57,10 +66,18 @@ func readyProbe(port int) func(ctx context.Context) bool {
 		}
 		res, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				note("no answer in time")
+			}
 			return false
 		}
 		res.Body.Close()
-		return res.StatusCode == http.StatusOK || res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden
+		if res.StatusCode >= 500 {
+			note(res.Status)
+			return false
+		}
+		last = ""
+		return true
 	}
 }
 

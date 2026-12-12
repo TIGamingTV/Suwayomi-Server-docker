@@ -15,6 +15,17 @@ RUN if [ -n "$TACHIDESK_ABORT_HANDLER_DOWNLOAD_URL" ]; then \
       rm -rf /var/lib/apt/lists/* || exit 1; \
     fi
 
+# The supervisor in front of the server (supervisor/): slim mode, WebView on demand, sleep when idle. A static Go
+# binary, cross-compiled once on the build machine for each target.
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS supervisor
+ARG TARGETOS
+ARG TARGETARCH
+ARG SUPERVISOR_VERSION=dev
+WORKDIR /src
+COPY supervisor/ ./
+RUN go test ./... && \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$SUPERVISOR_VERSION" -o /out/engine-supervisor .
+
 FROM eclipse-temurin:25.0.5.1_2-jre-noble
 
 ARG TARGETPLATFORM
@@ -62,6 +73,8 @@ RUN userdel -r ubuntu && \
 
 COPY scripts/create_server_conf.sh /home/suwayomi/create_server_conf.sh
 COPY scripts/startup_script.sh /home/suwayomi/startup_script.sh
+COPY scripts/start_engine.sh /home/suwayomi/start_engine.sh
+COPY --from=supervisor /out/engine-supervisor /home/suwayomi/engine-supervisor
 
 ARG TACHIDESK_RELEASE_DOWNLOAD_URL
 # Copy the app into the container
@@ -99,9 +112,21 @@ ENV HOME=/home/suwayomi
 # JDK_JAVA_OPTIONS takes precedence over JAVA_TOOL_OPTIONS, so redefine it to change this.
 ENV MALLOC_ARENA_MAX=2 \
     JDK_JAVA_OPTIONS="-XX:TrimNativeHeapInterval=60000 -XX:G1PeriodicGCInterval=300000 -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10"
+# The supervisor (supervisor/, README.md "Supervisor"): the server starts without Chromium and Xvfb
+# and gets them only when a WebView is asked for; ENGINE_SLEEP=true stops it after ENGINE_IDLE_MINUTES unused and
+# the next request starts it again. Suwayomi's own web UI is off: set WEB_UI_ENABLED=true to have it back.
+ENV ENGINE_SUPERVISOR=true \
+    ENGINE_WEBVIEW=on-demand \
+    ENGINE_SLEEP=false \
+    ENGINE_IDLE_MINUTES=15 \
+    WEB_UI_ENABLED=false
 WORKDIR /home/suwayomi
 USER suwayomi
 EXPOSE 4567
+# Asks the supervisor, which answers without waking a sleeping server. With the supervisor switched off, asks the
+# server itself (401: up, with authentication on).
+HEALTHCHECK --interval=60s --timeout=10s --start-period=90s --retries=3 \
+  CMD if [ "$ENGINE_SUPERVISOR" = "false" ]; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"${BIND_PORT:-4567}"'; printf "GET /api/v1/settings/about HTTP/1.0\r\n\r\n" >&3; head -1 <&3 | grep -qE " (200|401) "'; else /home/suwayomi/engine-supervisor health; fi
 
 ENTRYPOINT ["tini", "--"]
 CMD ["/home/suwayomi/startup_script.sh"]

@@ -129,49 +129,10 @@ sed -i -r "s/server.hikariMaxPoolSize = ([0-9]+|[a-zA-Z]+)( #)?/server.hikariMax
 # webview
 sed -i -r "s/server.kcefEnabled = ([0-9]+|[a-zA-Z]+)( #)?/server.kcefEnabled = ${KCEF_ENABLED:-\1} #/" /home/suwayomi/.local/share/Tachidesk/server.conf
 
-rm -rf /home/suwayomi/.local/share/Tachidesk/cache/kcef/Singleton*
-
-if command -v Xvfb >/dev/null; then
-  # Xvfb is started here and java exec'd below, instead of going through xvfb-run, so that java is tini's direct child.
-  # xvfb-run's shell dies on the container's stop signal right away, tini exits with it, and the kernel then kills java
-  # before it could shut down (close the database, ...).
-  # -displayfd picks a free display, like xvfb-run's --auto-servernum, and writes it once Xvfb accepts connections.
-  display_file="$(mktemp)"
-  Xvfb -displayfd 3 -screen 0 1280x1024x24 -nolisten tcp 3>"$display_file" >/dev/null 2>&1 &
-  tries=0
-  while [ ! -s "$display_file" ] && [ "$tries" -lt 100 ]; do
-    sleep 0.1
-    tries=$((tries + 1))
-  done
-  if [ -s "$display_file" ]; then
-    export DISPLAY=":$(cat "$display_file")"
-  else
-    echo "Xvfb did not start, the WebView will not work"
-  fi
-  rm -f "$display_file"
-
-  if [ -d /opt/kcef/jcef ]; then
-    # if we have KCEF downloaded in the container, attempt to link it into the data directory where Suwayomi expects it
-    if [ ! -d /home/suwayomi/.local/share/Tachidesk/bin ]; then
-      mkdir -p /home/suwayomi/.local/share/Tachidesk/bin
-    fi
-    if [ ! -d /home/suwayomi/.local/share/Tachidesk/bin/kcef ] && [ ! -L /home/suwayomi/.local/share/Tachidesk/bin/kcef ]; then
-      rm -rf /home/suwayomi/.local/share/Tachidesk/bin/kcef
-      ln -s /opt/kcef/jcef /home/suwayomi/.local/share/Tachidesk/bin/kcef
-    fi
-  fi
-  if [ -d /home/suwayomi/.local/share/Tachidesk/bin/kcef ] || [ -L /home/suwayomi/.local/share/Tachidesk/bin/kcef ]; then
-    # make sure all files are always executable. KCEF (and our downloader) ensure this on creation, but if the flag is lost
-    # at some point, CEF will die
-    chmod -R a+x /home/suwayomi/.local/share/Tachidesk/bin/kcef 2>/dev/null || true
-  fi
-  export LD_PRELOAD=/home/suwayomi/.local/share/Tachidesk/bin/kcef/libcef.so
-else
-  echo "Suwayomi built without KCEF support, not starting Xvfb"
+# The JVM is started by start_engine.sh: under the supervisor (the default), which starts it slim -- without
+# Chromium and Xvfb -- until a WebView is asked for, and can put it to sleep while nothing uses it
+# (ENGINE_SLEEP); or directly, as before, with ENGINE_SUPERVISOR=false.
+if [ "${ENGINE_SUPERVISOR:-true}" != "false" ] && [ -x /home/suwayomi/engine-supervisor ]; then
+  exec /home/suwayomi/engine-supervisor
 fi
-if [ -f /opt/catch_abort.so ]; then
-  export LD_PRELOAD="/opt/catch_abort.so $LD_PRELOAD"
-fi
-echo "LD_PRELOAD=$LD_PRELOAD"
-export DBUS_SESSION_BUS_ADDRESS="disabled:"
-exec java -Duser.home=/home/suwayomi -jar "/home/suwayomi/startup/tachidesk_latest.jar";
+ENGINE_MODE=legacy exec /home/suwayomi/start_engine.sh

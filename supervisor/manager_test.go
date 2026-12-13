@@ -326,6 +326,89 @@ func TestStartTimeoutFails(t *testing.T) {
 	}
 }
 
+func TestLaunchFailureAnswersAtOnce(t *testing.T) {
+	r := newRig(sleepy)
+	r.l.fail = true
+	t0 := time.Now()
+	_, err := r.m.Acquire(ctx(t), Ask{Wake: true})
+	if err == nil || !strings.Contains(err.Error(), "could not start: boom") {
+		t.Fatalf("err %v, want the launch error", err)
+	}
+	if d := time.Since(t0); d > time.Second {
+		t.Fatalf("answered after %s: waited for the request's deadline", d)
+	}
+	if r.m.State() != Failed {
+		t.Fatalf("state %s", r.m.State())
+	}
+}
+
+// waitLaunches waits for n launches and the server running again.
+func waitLaunches(t *testing.T, r *rig, n int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(r.l.started()) < n && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(r.l.started()); got != n {
+		t.Fatalf("%d launches, want %d", got, n)
+	}
+	waitState(t, r.m, Running)
+}
+
+func TestWebViewToSlimKeepsTheIdleClock(t *testing.T) {
+	r := newRig(Settings{Sleep: true, IdleMinutes: 60, WebView: WebViewOnDemand})
+	rel, _ := r.m.Acquire(ctx(t), Ask{Wake: true, Touch: true, WebView: true})
+	rel()
+	r.c.Add(11 * time.Minute)
+	r.m.Tick()
+	waitLaunches(t, r, 2)
+	if got := r.l.started()[1]; got != Slim {
+		t.Fatalf("restarted in %s", got)
+	}
+	// The restart is the supervisor's own doing, not a request: it sleeps 60 minutes after the last request, not 60
+	// minutes after the restart.
+	r.c.Add(50 * time.Minute)
+	r.m.Tick()
+	waitState(t, r.m, Asleep)
+	if n := len(r.l.started()); n != 2 {
+		t.Fatalf("%d launches", n)
+	}
+}
+
+func TestNoSlimRestartRightBeforeSleep(t *testing.T) {
+	r := newRig(sleepy) // 15 idle minutes; the WebView goes unused after 10
+	rel, _ := r.m.Acquire(ctx(t), Ask{Wake: true, Touch: true, WebView: true})
+	rel()
+	for i := 0; i < 14; i++ {
+		r.c.Add(time.Minute)
+		r.m.Tick()
+		if r.m.State() != Running {
+			t.Fatalf("minute %d: state %s", i+1, r.m.State())
+		}
+	}
+	r.c.Add(time.Minute)
+	r.m.Tick()
+	waitState(t, r.m, Asleep)
+	if got := r.l.started(); len(got) != 1 {
+		t.Fatalf("launches %v: restarted without Chromium only to sleep", got)
+	}
+}
+
+func TestHealthURL(t *testing.T) {
+	for listen, want := range map[string]string{
+		"0.0.0.0:4567":    "http://127.0.0.1:4567/__supervisor/health",
+		"[::]:4567":       "http://127.0.0.1:4567/__supervisor/health",
+		":4600":           "http://127.0.0.1:4600/__supervisor/health",
+		"10.1.2.3:4567":   "http://10.1.2.3:4567/__supervisor/health",
+		"127.0.0.1:14567": "http://127.0.0.1:14567/__supervisor/health",
+		"[fd00::5]:4567":  "http://[fd00::5]:4567/__supervisor/health",
+	} {
+		if got := healthURL(listen); got != want {
+			t.Errorf("healthURL(%q) = %q, want %q", listen, got, want)
+		}
+	}
+}
+
 func TestShutdownStopsServer(t *testing.T) {
 	r := newRig(Settings{Sleep: false, IdleMinutes: 15, WebView: WebViewOnDemand})
 	r.m.Tick()

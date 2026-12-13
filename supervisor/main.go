@@ -47,8 +47,7 @@ func main() {
 	dataDir := envStr("ENGINE_DATA_DIR", "/home/suwayomi/.local/share/Tachidesk")
 	tmpRoot := envStr("ENGINE_TMP_DIR", filepath.Join(os.TempDir(), "Tachidesk"))
 	internalPort := envInt("ENGINE_INTERNAL_PORT", 4568, 1, 65535)
-	listen := net.JoinHostPort(envStr("BIND_IP", "0.0.0.0"), envStr("BIND_PORT", "4567"))
-	listen = envStr("ENGINE_LISTEN", listen)
+	listen := listenAddr()
 
 	store := NewStore(filepath.Join(dataDir, "supervisor.json"), DefaultsFromEnv())
 	pageCache := filepath.Join(tmpRoot, "manga-cache")
@@ -111,11 +110,28 @@ func main() {
 	}
 }
 
+// listenAddr is where the supervisor answers: ENGINE_LISTEN, else Suwayomi's own BIND_IP:BIND_PORT.
+func listenAddr() string {
+	return envStr("ENGINE_LISTEN", net.JoinHostPort(envStr("BIND_IP", "0.0.0.0"), envStr("BIND_PORT", "4567")))
+}
+
+// healthURL is the supervisor's health endpoint as seen from inside the container: the address it listens on, or
+// the loopback when it listens on every address.
+func healthURL(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		host, port = "", envStr("BIND_PORT", "4567")
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/__supervisor/health"
+}
+
 // healthCommand is the container's HEALTHCHECK: the supervisor answers, and the server has not failed for good.
 func healthCommand() int {
-	port := envStr("BIND_PORT", "4567")
 	c := &http.Client{Timeout: 5 * time.Second}
-	res, err := c.Get("http://127.0.0.1:" + port + "/__supervisor/health")
+	res, err := c.Get(healthURL(listenAddr()))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

@@ -104,7 +104,7 @@ To keep the server's memory from growing over time, the image sets `MALLOC_ARENA
 ### Supervisor: WebView on demand, sleep when idle
 The container runs a small supervisor (`supervisor/`, about 10 MB) in front of the server. It listens on Suwayomi's port, proxies to the server on a loopback port, and saves memory in two ways:
 
-- **WebView on demand.** The upstream image always starts Chromium (KCEF) and the Xvfb display it renders on, and preloads `libcef.so` into Java, whether or not anything uses a WebView. Here the server starts *slim*, without them. When a WebView is asked for (`/api/v1/webview`, or `POST /__supervisor/webview`), it is restarted with them, once the requests in flight are done. After `ENGINE_WEBVIEW_IDLE_MINUTES` with the WebView unused, it goes back to slim.
+- **WebView on demand.** The upstream image always starts Chromium (KCEF) and the Xvfb display it renders on, and preloads `libcef.so` into Java, whether or not anything uses a WebView. Here the server starts *slim*, without them. When a WebView is asked for (`/api/v1/webview`, or `POST /__supervisor/webview`), it is restarted with them, once the requests in flight are done. After `ENGINE_WEBVIEW_IDLE_MINUTES` with the WebView unused, it goes back to slim, unless sleep is on and due within that time anyway. Such a restart is not a request and does not postpone the sleep.
 - **Sleep.** With `ENGINE_SLEEP=true`, the server is stopped after `ENGINE_IDLE_MINUTES` without a request, which leaves only the supervisor. The next request starts it again and waits for it. Stopping is a clean shutdown (SIGTERM), and Suwayomi's page cache (`/tmp/Tachidesk/manga-cache`) is emptied each time.
 
 Measured with 9 extensions installed, after browsing, searching and reading through each:
@@ -129,6 +129,7 @@ Waking took 2.7 s on the test machine (9 extensions); a slower CPU takes longer.
 |     **ENGINE_START_TIMEOUT**      |    `300`    | Seconds the server has to start answering before the start counts as failed. |
 |      **ENGINE_STOP_TIMEOUT**      |    `30`     | Seconds the server has to exit before it is killed. |
 |     **ENGINE_INTERNAL_PORT**      |   `4568`    | The loopback port the server listens on behind the supervisor. |
+|        **ENGINE_LISTEN**          | `BIND_IP:BIND_PORT` | The address the supervisor listens on. The `HEALTHCHECK` asks the same address, or the loopback when it is every address. |
 
 The image also sets `WEB_UI_ENABLED=false`, so Suwayomi's own web UI is off. Set `WEB_UI_ENABLED=true` to turn it back on.
 

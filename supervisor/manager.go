@@ -66,6 +66,9 @@ type Ask struct {
 type run struct {
 	proc Proc
 	done chan struct{}
+	// wake: started for a request (or to keep an always-on server up), which counts as activity. A restart the
+	// supervisor decides on its own -- a WebView mode change -- is not: the idle clock runs on through it.
+	wake bool
 }
 
 // Manager owns the JVM's lifecycle.
@@ -90,6 +93,7 @@ type Manager struct {
 	cur          *run
 	stopReason   string
 	pendingMode  Mode
+	pendingWake  bool
 	inflight     int
 	webviewConns int
 	lastActivity time.Time
@@ -149,7 +153,7 @@ func (m *Manager) Acquire(ctx context.Context, ask Ask) (release func(), err err
 					m.mu.Unlock()
 					return nil, ErrNotAwake{State: m.state}
 				}
-				m.restartLocked(WebView, "a WebView was asked for")
+				m.restartLocked(WebView, "a WebView was asked for", true)
 				break
 			}
 			m.inflight++
@@ -179,7 +183,13 @@ func (m *Manager) Acquire(ctx context.Context, ask Ask) (release func(), err err
 			if s.WebView == WebViewAlways || wantWebView {
 				mode = WebView
 			}
-			m.startLocked(mode, ask.Reason)
+			m.startLocked(mode, ask.Reason, true)
+			if m.state == Failed {
+				// The launch itself failed: nothing will change the state until the backoff ends, so say why now
+				// instead of waiting for the change below until the request times out.
+				m.mu.Unlock()
+				continue
+			}
 		default: // Starting, Draining, Stopping
 			if !ask.Wake {
 				st := m.state
@@ -188,7 +198,7 @@ func (m *Manager) Acquire(ctx context.Context, ask Ask) (release func(), err err
 			}
 			if wantWebView && m.state == Starting && m.mode == Slim {
 				// It would only have to be restarted once up: restart now.
-				m.restartLocked(WebView, "a WebView was asked for")
+				m.restartLocked(WebView, "a WebView was asked for", true)
 				break
 			}
 		}
@@ -219,13 +229,15 @@ func (m *Manager) release(ask Ask) {
 	}
 }
 
-// startLocked launches the JVM. The caller holds the lock.
-func (m *Manager) startLocked(mode Mode, reason string) {
+// startLocked launches the JVM. wake: see run.wake. The caller holds the lock.
+func (m *Manager) startLocked(mode Mode, reason string, wake bool) {
 	now := m.Now()
 	m.mode = mode
 	m.startedAt = now
 	m.readyAt = time.Time{}
-	m.lastActivity = now
+	if wake {
+		m.lastActivity = now
+	}
 	m.wakeReason = reason
 	m.stopReason = ""
 	m.pendingMode = ""
@@ -236,7 +248,7 @@ func (m *Manager) startLocked(mode Mode, reason string) {
 		m.failLocked(fmt.Sprintf("could not start: %v", err))
 		return
 	}
-	r := &run{proc: p, done: make(chan struct{})}
+	r := &run{proc: p, done: make(chan struct{}), wake: wake}
 	m.cur = r
 	m.setStateLocked(Starting)
 	go m.watch(r)
@@ -274,7 +286,7 @@ func (m *Manager) watch(r *run) {
 		m.failLocked("the server did not answer in time")
 	case m.state == Stopping:
 		if m.pendingMode != "" && !m.shuttingDown {
-			m.startLocked(m.pendingMode, m.stopReason)
+			m.startLocked(m.pendingMode, m.stopReason, m.pendingWake)
 			return
 		}
 		m.logf("the server stopped (%s)", m.stopReason)
@@ -307,7 +319,9 @@ func (m *Manager) waitReady(r *run) {
 		if ok {
 			now := m.Now()
 			m.readyAt = now
-			m.lastActivity = now
+			if r.wake {
+				m.lastActivity = now
+			}
 			if m.mode == WebView {
 				m.lastWebView = now
 			}
@@ -331,9 +345,11 @@ func (m *Manager) waitReady(r *run) {
 	}
 }
 
-// restartLocked restarts the JVM in a mode once the requests in flight are over (at most DrainTimeout).
-func (m *Manager) restartLocked(mode Mode, reason string) {
+// restartLocked restarts the JVM in a mode once the requests in flight are over (at most DrainTimeout). wake: see
+// run.wake.
+func (m *Manager) restartLocked(mode Mode, reason string, wake bool) {
 	m.pendingMode = mode
+	m.pendingWake = wake
 	m.stopReason = reason
 	if m.state == Starting || m.inflight == 0 {
 		m.stopLocked(reason)
@@ -386,16 +402,19 @@ func (m *Manager) Tick() {
 			return
 		}
 		idle := time.Duration(s.IdleMinutes) * time.Minute
+		// Going to sleep within the WebView's own idle time anyway: a restart without Chromium first would cost a JVM
+		// start to save its memory for a few minutes at most.
+		sleepsSoon := s.Sleep && m.lastActivity.Add(idle).Sub(now) <= m.WebViewIdle
 		switch {
 		case s.Sleep && now.Sub(m.lastActivity) >= idle:
 			m.pendingMode = ""
 			m.stopLocked(fmt.Sprintf("asleep after %d idle minute(s)", s.IdleMinutes))
 		case m.mode == WebView && s.WebView == WebViewOff:
-			m.restartLocked(Slim, "the WebView was switched off")
-		case m.mode == WebView && s.WebView == WebViewOnDemand && m.webviewConns == 0 && now.Sub(m.lastWebView) >= m.WebViewIdle:
-			m.restartLocked(Slim, "the WebView went unused")
+			m.restartLocked(Slim, "the WebView was switched off", false)
+		case m.mode == WebView && s.WebView == WebViewOnDemand && m.webviewConns == 0 && now.Sub(m.lastWebView) >= m.WebViewIdle && !sleepsSoon:
+			m.restartLocked(Slim, "the WebView went unused", false)
 		case m.mode == Slim && s.WebView == WebViewAlways:
-			m.restartLocked(WebView, "the WebView was switched to always")
+			m.restartLocked(WebView, "the WebView was switched to always", false)
 		}
 	case Asleep:
 		if !s.Sleep {
@@ -403,7 +422,7 @@ func (m *Manager) Tick() {
 			if s.WebView == WebViewAlways {
 				mode = WebView
 			}
-			m.startLocked(mode, "always on")
+			m.startLocked(mode, "always on", true)
 		}
 	case Failed:
 		if !s.Sleep && !now.Before(m.retryAt) {
@@ -411,7 +430,7 @@ func (m *Manager) Tick() {
 			if s.WebView == WebViewAlways {
 				mode = WebView
 			}
-			m.startLocked(mode, "restart after a failure")
+			m.startLocked(mode, "restart after a failure", true)
 		}
 	}
 }

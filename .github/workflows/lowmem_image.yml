@@ -94,36 +94,36 @@ jobs:
           mkdir -p "$RUNNER_TEMP/a" "$RUNNER_TEMP/b" && chmod 777 "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
 
           # Always on, slim: answers, no Chromium in the container.
-          docker run -d --name a -p 127.0.0.1:4601:4567 -v "$RUNNER_TEMP/a:/home/suwayomi/.local/share/Tachidesk" suwayomi-lowmem:test
-          up http://127.0.0.1:4601/api/v1/settings/about/ || { docker logs a; exit 1; }
+          docker run -d --name sw-a -p 127.0.0.1:4601:4567 -v "$RUNNER_TEMP/a:/home/suwayomi/.local/share/Tachidesk" suwayomi-lowmem:test
+          up http://127.0.0.1:4601/api/v1/settings/about/ || { docker logs sw-a; exit 1; }
           curl -s http://127.0.0.1:4601/api/v1/settings/about/ | grep -q Suwayomi-Server
           curl -s http://127.0.0.1:4601/__supervisor/state | tee /dev/stderr | jq -e '.state == "running" and .mode == "slim"'
-          if xvfb a; then echo 'Xvfb runs in slim mode'; exit 1; fi
-          docker exec a /home/suwayomi/engine-supervisor health
+          if xvfb sw-a; then echo 'Xvfb runs in slim mode'; exit 1; fi
+          docker exec sw-a /home/suwayomi/engine-supervisor health
 
           # A WebView restarts it with Chromium.
           curl -sf -m 240 -X POST http://127.0.0.1:4601/__supervisor/webview | jq -e '.mode == "webview" and .state == "running"'
-          xvfb a
-          docker stats --no-stream a
-          docker stop a && docker logs a | tail -40
+          xvfb sw-a
+          docker stats --no-stream sw-a
+          docker stop sw-a && docker logs sw-a | tail -40
 
           # Sleep: asleep at boot, a request that may not wake gets 503, a request wakes it.
-          docker run -d --name b -p 127.0.0.1:4602:4567 -e ENGINE_SLEEP=true -e AUTH_MODE=basic_auth -e AUTH_USERNAME=u -e AUTH_PASSWORD=p \
+          docker run -d --name sw-b -p 127.0.0.1:4602:4567 -e ENGINE_SLEEP=true -e AUTH_MODE=basic_auth -e AUTH_USERNAME=u -e AUTH_PASSWORD=p \
             -v "$RUNNER_TEMP/b:/home/suwayomi/.local/share/Tachidesk" suwayomi-lowmem:test
-          up http://127.0.0.1:4602/__supervisor/health || { docker logs b; exit 1; }
+          up http://127.0.0.1:4602/__supervisor/health || { docker logs sw-b; exit 1; }
           curl -s http://127.0.0.1:4602/__supervisor/state | jq -e '.state == "asleep"'
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Engine-Wake: 0' http://127.0.0.1:4602/api/v1/settings/about/)" = 503
           test "$(curl -s -m 240 -o /dev/null -w '%{http_code}' -u u:p http://127.0.0.1:4602/api/v1/settings/about/)" = 200
           curl -s http://127.0.0.1:4602/__supervisor/state | jq -e '.state == "running"'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"idleMinutes":5}' http://127.0.0.1:4602/__supervisor/config)" = 401
           curl -sf -u u:p -X POST -d '{"idleMinutes":5}' http://127.0.0.1:4602/__supervisor/config | jq -e '.settings.idleMinutes == 5'
-          docker stop b && docker logs b | grep supervisor
+          docker stop sw-b && docker logs sw-b | grep supervisor
 
           # Without the supervisor: the upstream behaviour.
-          docker run -d --name c -p 127.0.0.1:4603:4567 -e ENGINE_SUPERVISOR=false suwayomi-lowmem:test
-          up http://127.0.0.1:4603/api/v1/settings/about/ || { docker logs c; exit 1; }
-          xvfb c
-          docker stop c
+          docker run -d --name sw-c -p 127.0.0.1:4603:4567 -e ENGINE_SUPERVISOR=false suwayomi-lowmem:test
+          up http://127.0.0.1:4603/api/v1/settings/about/ || { docker logs sw-c; exit 1; }
+          xvfb sw-c
+          docker stop sw-c
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
